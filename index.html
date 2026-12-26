@@ -270,7 +270,7 @@ textarea{width:100%;min-height:110px}
     <button data-tab="src" class="on">素材</button><button data-tab="vid">コマ選び</button><button data-tab="adj">調整</button><button data-tab="shp">図形</button><button data-tab="txt">文字</button><button data-tab="dsn">デザイン</button><button data-tab="cmt">コメント</button><button data-tab="opt">設定</button>
   </div>
   <div class="sheet" id="sheet">
-    <div data-pane="src"><div class="strip" id="pick"></div><p class="tip">写真をタップして選びます。選び直すと、その面の印はリセットされます。</p></div>
+    <div data-pane="src"><div class="strip" id="pick"></div><div class="row2" style="margin-top:8px"><button class="chip" id="rotSrc" type="button">↻ この写真を90°回す</button></div><p class="tip">写真をタップして選びます。選び直すと、その面の印はリセットされます。</p></div>
     <div data-pane="vid" hidden>
       <div id="vidNo" class="tip">選んでいる素材は写真です。動画を選ぶとコマ送りできます。</div>
       <div id="vidGrp">
@@ -467,7 +467,81 @@ async function sniff(f){
 const fitCanvas=(src,w,h)=>{const k=Math.min(1,MAXPX/Math.max(w,h)),c=mk(w*k,h*k),x=c.getContext('2d');x.imageSmoothingQuality='high';x.drawImage(src,0,0,c.width,c.height);if(!c.width||!c.height)throw new Error('size');return c};
 async function viaBitmap(blob){const bm=await createImageBitmap(blob,{imageOrientation:'from-image'});try{return fitCanvas(bm,bm.width,bm.height)}finally{bm.close&&bm.close()}}
 function viaImg(blob){return new Promise((res,rej)=>{const u=URL.createObjectURL(blob),im=new Image();im.onload=()=>{try{res(fitCanvas(im,im.naturalWidth,im.naturalHeight))}catch(e){rej(e)}URL.revokeObjectURL(u)};im.onerror=()=>{URL.revokeObjectURL(u);rej(new Error('img'))};im.src=u})}
-async function anyDecode(blob){try{return await viaBitmap(blob)}catch(e){return await viaImg(blob)}}
+async function anyDecode(blob){try{const c=await viaBitmap(blob);c._via='bitmap';return c}catch(e){const c=await viaImg(blob);c._via='img';return c}}
+/* ---------- 写真の向き：スマホの写真は「本当は縦向き」という情報（EXIF・HEIFの回転情報）だけを持っていることがある。ブラウザがそれを使わずに読んだときは、ここで正しい向きに直す ---------- */
+function orientCanvas(c,o){ // EXIFの向き（1〜8）どおりに描き直す
+  if(!(o>=2&&o<=8))return c;const w=c.width,h=c.height,sw=o>=5,out=mk(sw?h:w,sw?w:h),x=out.getContext('2d');
+  switch(o){case 2:x.transform(-1,0,0,1,w,0);break;case 3:x.transform(-1,0,0,-1,w,h);break;case 4:x.transform(1,0,0,-1,0,h);break;
+    case 5:x.transform(0,1,1,0,0,0);break;case 6:x.transform(0,1,-1,0,h,0);break;case 7:x.transform(0,-1,-1,0,h,w);break;case 8:x.transform(0,-1,1,0,0,w);break}
+  x.drawImage(c,0,0);for(const k of ['_via','_heic'])if(c[k])out[k]=c[k];return out;
+}
+const rotCW=(c,n)=>orientCanvas(c,[1,6,3,8][((n%4)+4)%4]);   // 時計回りに90°×n
+function jpegOri(b){ // JPEGのEXIFから向き（1〜8）を読む
+  if(b[0]!==0xFF||b[1]!==0xD8)return 1;let p=2;
+  while(p+10<b.length){
+    if(b[p]!==0xFF)return 1;const m=b[p+1];if(m===0xFF){p++;continue}if(m===0xDA||m===0xD9)return 1;const L=b[p+2]<<8|b[p+3];
+    if(m===0xE1&&b[p+4]===0x45&&b[p+5]===0x78&&b[p+6]===0x69&&b[p+7]===0x66){
+      const t=p+10,le=b[t]===0x49,r16=i=>le?b[i]|b[i+1]<<8:b[i]<<8|b[i+1],r32=i=>le?(b[i]|b[i+1]<<8|b[i+2]<<16|b[i+3]<<24)>>>0:(b[i]<<24|b[i+1]<<16|b[i+2]<<8|b[i+3])>>>0;
+      const ifd=t+r32(t+4);if(ifd+2>b.length)return 1;const n=r16(ifd);
+      for(let i=0;i<n;i++){const e=ifd+2+i*12;if(e+12>b.length)break;if(r16(e)===0x0112){const v=r16(e+8);return v>=1&&v<=8?v:1}}
+      return 1;
+    }
+    p+=2+L;
+  }
+  return 1;
+}
+function heicOri(b){ // HEIF（iPhoneの写真など）の回転情報（irot：反時計回りに90°×q）と、元の大きさ（ispe：いちばん大きいもの）
+  let q=0,w=0,h=0,got=false;const u32=i=>(b[i]<<24|b[i+1]<<16|b[i+2]<<8|b[i+3])>>>0;
+  for(let i=4;i+16<b.length;i++){
+    if(b[i]!==0x69)continue;
+    if(!got&&b[i+1]===0x72&&b[i+2]===0x6F&&b[i+3]===0x74&&u32(i-4)===9){q=b[i+4]&3;got=true}
+    else if(b[i+1]===0x73&&b[i+2]===0x70&&b[i+3]===0x65&&u32(i-4)===20){const W=u32(i+8),H=u32(i+12);if(W*H>w*h){w=W;h=H}}
+  }
+  return{q,w,h};
+}
+const oriTest={};
+function oriApplied(via){ // このブラウザの読み込み方が、EXIFの向きを自分で使うかを一度だけ試す（右向き6の小さな画像で確かめる）
+  return oriTest[via]||(oriTest[via]=(async()=>{try{
+    const c=mk(16,8),x=c.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,8,8);x.fillStyle='#fff';x.fillRect(8,0,8,8);
+    const b=new Uint8Array(await readBuf(await blobOf(c,'image/jpeg',.95)));let at=2;if(b[2]===0xFF&&b[3]===0xE0)at=4+(b[4]<<8|b[5]);
+    const ex=new Uint8Array([0xFF,0xE1,0,0x22,0x45,0x78,0x69,0x66,0,0,0x4D,0x4D,0,0x2A,0,0,0,8,0,1,1,0x12,0,3,0,0,0,1,0,6,0,0,0,0,0,0]);
+    const t=new Blob([b.subarray(0,at),ex,b.subarray(at)],{type:'image/jpeg'});
+    const o=via==='img'?await viaImg(t):await viaBitmap(t);return o.height>o.width;
+  }catch(e){return true}})());
+}
+const heicDone={}; // HEIFの回転情報を、読み込み側がすでに使ったか（読み方ごとに一度分かれば覚える）
+async function fixOri(f,kind,c){
+  try{
+    const b=new Uint8Array(await readBuf(f.slice(0,262144)));
+    if(b[0]===0xFF&&b[1]===0xD8){const o=jpegOri(b);if(o>1&&!(await oriApplied(c._via)))return orientCanvas(c,o);return c}
+    if(kind==='heic'){const h=heicOri(b);if(!h.q)return c;const key=c._heic||'native';let done=heicDone[key];
+      if(h.q%2&&h.w&&h.w!==h.h){done=(c.width>c.height)!==(h.w>h.h);heicDone[key]=done}
+      if(done===false)return rotCW(c,4-h.q)}
+  }catch(e){}
+  return c;
+}
+/* 向きの情報が無いまま横向き・逆さまに写っている写真は、端末内AIの骨格の点で見つけて回す（写真は送りません） */
+function upScore(L,W,H){ // 1に近いほど「頭が上・足が下」のまっすぐな向き。-1は逆さま
+  const v=i=>L[i].visibility??1,P=i=>({x:L[i].x*W,y:L[i].y*H}),mid=(a,b)=>({x:(P(a).x+P(b).x)/2,y:(P(a).y+P(b).y)/2}),D=Math.max(W,H);
+  let s=0,n=0;const add=(a,b,wt)=>{const dx=b.x-a.x,dy=b.y-a.y,l=Math.hypot(dx,dy);if(l>D*.04){s+=wt*dy/l;n+=wt}};
+  if(Math.min(v(11),v(12),v(23),v(24))>.5)add(mid(11,12),mid(23,24),2);
+  if(v(0)>.5&&Math.min(v(27),v(28))>.5)add(P(0),mid(27,28),2);
+  if(Math.min(v(2),v(5),v(9),v(10))>.5)add(mid(2,5),mid(9,10),1);
+  return n?s/n:null;
+}
+const bodyVis=L=>{const v=i=>L[i].visibility??1;return v(0)>.6&&Math.min(v(11),v(12))>.6};
+let poseSlow=false;
+async function uprightTurns(c){ // 時計回りに何回90°回せば人物がまっすぐ立つか。分からなければ0、端末内AIの準備がまだならnull
+  if(!c||localOK===false)return 0;if(localOK!==true&&poseSlow)return null;
+  let lm;try{lm=await withTimeout(getPose(),30000,'localfail')}catch(e){if(localOK===false)return 0;poseSlow=true;return null}
+  const base=shrink(c,640),one=n=>{const im=rotCW(base,n);let r;try{r=lm.detect(im)}catch(e){return null}
+    const m=r.segmentationMasks&&r.segmentationMasks[0];try{m&&m.close&&m.close()}catch(e){}
+    const L=r.landmarks&&r.landmarks[0];return L?{n,body:bodyVis(L),s:upScore(L,im.width,im.height)}:null};
+  const a=one(0);if(a&&a.s!=null&&a.s>.6)return 0;              // ふつうの向き
+  let best=null;for(const n of [1,3,2]){const b=one(n);if(b&&b.body&&b.s!=null&&b.s>.8&&(!best||b.s>best.s))best=b}
+  if(!best||(a&&a.s!=null&&best.s-a.s<.5))return 0;              // はっきり良くならなければ回さない（足元のアップなど）
+  return best.n;
+}
 let heicLib=null;
 function loadHeic(){return heicLib||(heicLib=new Promise((res,rej)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js';setTimeout(()=>{if(!window.heic2any){heicLib=null;rej(new Error('heic'))}},30000);s.onload=()=>window.heic2any?res(window.heic2any):rej(new Error('heic'));s.onerror=()=>{heicLib=null;rej(new Error('heic'))};document.head.append(s)}))}
 async function fromRawPreview(f){ // DNG/TIFF：中に入っている最大のJPEGプレビューを使う
@@ -479,14 +553,19 @@ async function fromRawPreview(f){ // DNG/TIFF：中に入っている最大のJP
   }
   if(!best)throw new Error('raw');return best;
 }
-async function decodePhoto(f,kind){
-  if(kind==='heic'){try{return await anyDecode(f)}catch(e){try{toast(`${f.name}：HEIF形式をJPEGに変換しています…（少し時間がかかります）`);let jb=convCache.get(f);if(!jb){const h=await loadHeic();const out=await h({blob:f,toType:'image/jpeg',quality:.92});jb=Array.isArray(out)?out[0]:out;convCache.set(f,jb)}return await anyDecode(jb)}catch(e2){throw{code:'heif'}}}}
+async function decodePhoto(f,kind){return fixOri(f,kind,await decodeRaw(f,kind))}
+async function decodeRaw(f,kind){
+  if(kind==='heic'){try{const c0=await anyDecode(f);c0._heic='native';return c0}catch(e){try{toast(`${f.name}：HEIF形式をJPEGに変換しています…（少し時間がかかります）`);let jb=convCache.get(f);if(!jb){const h=await loadHeic();const out=await h({blob:f,toType:'image/jpeg',quality:.92});jb=Array.isArray(out)?out[0]:out;convCache.set(f,jb)}const c1=await anyDecode(jb);c1._heic='conv';return c1}catch(e2){throw{code:'heif'}}}}
   if(kind==='tiff'){try{return await anyDecode(f)}catch(e){return fromRawPreview(f)}}
   try{return await anyDecode(f)}catch(e){return fromRawPreview(f)}
 }
 async function getStill(it){ // 比較に使う画像は、選んだときに読み込む（メモリ節約）
   if(it.type!=='image')return null;
-  if(!it.full)it.full=await decodePhoto(it.file,it.kind);
+  if(!it.full){if(!it.decP)it.decP=decodePhoto(it.file,it.kind).then(c=>{it.full=it.up?rotCW(c,it.up):c},e=>{it.decP=null;throw e});await it.decP}
+  if(it.up===undefined){ // 横向き・逆さまに写っている写真は、端末内AIで向きを確かめて正しい向きに回す（1枚につき1回だけ）
+    if(!it.upP)it.upP=uprightTurns(it.full).then(n=>{if(n==null){it.upP=null;return}it.up=n;if(n){it.full=rotCW(it.full,n);it.autoRot=n;it.thumb=shrink(it.full,320);it.feat=undefined;drawLib()}},()=>{it.upP=null});
+    await it.upP;
+  }
   return it.full;
 }
 let loading=0;
@@ -1328,6 +1407,59 @@ function autoAlignDetect(def,sd,force){
 const CATS=[{k:'mix',m:'*',l:'まとめて入れる',d:'種類が混ざっていてもOK。AIが自動で判別します'},{k:'face',m:'face',l:'顔',d:'正面・右45°・左45°・右向き・左向き'},{k:'full',m:'posture',l:'全身',d:'正面・背面・左向き・右向き'},
   {k:'lower',m:'posture',l:'下半身',d:'自然立位（正面・背面）・踵揃え（正面・背面）'},{k:'feet',m:'posture',l:'足指',d:'上から撮った写真：自然 → グー → パー → チョキ（親指アップ）→ チョキ（親指ダウン）の順に撮ると確実です'},{k:'walk',m:'posture',l:'歩行動画',d:'前向き・後ろ向きの歩行動画（右足前・左足前を自動で探します）'}];
 const CATLBL={face:['face_front','face_r45','face_l45','face_right','face_left'],full:['full_front','full_back','full_left','full_right'],lower:['lower_front','lower_back','heels_front','heels_back'],feet:['toes','toes_fist','toes_spread','toes_scissors_up','toes_scissors_down']};
+/* ---------- 整顔：顔の左右の向き（角度）で5つのスロットに振り分ける ---------- */
+/* 顔のアップは体の骨格のAIでは見つけにくいため、顔専用の端末内AI（MediaPipe Face Landmarker）で顔の向きを測る。モデルを端末に読み込むだけで、写真はどこにも送らない */
+let faceP=null,faceOK=null;
+function getFaceLM(){
+  if(faceOK===false)return Promise.reject({code:'localfail'});if(faceP)return faceP;
+  faceP=(async()=>{const mod=await import(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MPV}/vision_bundle.mjs`);
+    const fs=await mod.FilesetResolver.forVisionTasks(`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MPV}/wasm`);
+    return mod.FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',delegate:'CPU'},runningMode:'IMAGE',numFaces:1,minFaceDetectionConfidence:.3,minFacePresenceConfidence:.3})})();
+  faceP.then(()=>{faceOK=true},()=>{faceP=null;faceOK=false});return faceP;
+}
+// 顔の向き（度）：＋＝写真の上で鼻が右を向いている、−＝左。正面0、真横±90。鼻先が両頬の中点からどちらへ出ているか（奥行きも使う）で測る
+function yawFromMesh(F,W,H){
+  const P=i=>({x:F[i].x*W,z:(F[i].z||0)*W}),a=P(234),b=P(454),n=P(1),dx=n.x-(a.x+b.x)/2,dz=Math.abs(n.z-(a.z+b.z)/2);
+  return Math.atan2(dx,dz)*180/Math.PI;
+}
+// 体の骨格のAIしか使えないとき：鼻と両耳の位置から、おおよその角度にする
+function poseFaceYaw(L){
+  if(!L)return null;const v=q=>L[q].visibility??1;if(v(0)<.3)return null;const ex=(L[7].x+L[8].x)/2,w=Math.abs(L[7].x-L[8].x)+.02;let x=(L[0].x-ex)/w;if(Math.min(v(7),v(8))<.35)x+=Math.sign(x||1)*.6;
+  const a=Math.abs(x),d=a<=.35?a/.35*45:45+Math.min(1,(a-.35)/.65)*45;return Math.sign(x)*d;
+}
+const faceLabelYaw=y=>{const a=Math.abs(y),r=y>0;return a<20?'face_front':a<65?(r?'face_r45':'face_l45'):(r?'face_right':'face_left')};
+async function faceYawOf(c){ // {yaw, how:'face'|'pose', big:顔の縦の大きさ（写真の高さに対する割合）} または null
+  if(!c)return null;const im=shrink(c,1024),W=im.width,H=im.height;let F=null;
+  try{const fl=await withTimeout(getFaceLM(),60000,'localfail');const r=fl.detect(im);F=r.faceLandmarks&&r.faceLandmarks[0]}catch(e){}
+  if(F&&F.length>454){const ys=F.map(p=>p.y);return{yaw:yawFromMesh(F,W,H),how:'face',big:Math.max(...ys)-Math.min(...ys)}}
+  let L=null;try{L=await withTimeout(poseOf(c),15000)}catch(e){}
+  const y=poseFaceYaw(L);return y==null?null:{yaw:y,how:'pose',big:null};
+}
+async function classifyFacesRemote(p,list){ // Gemini・ChatGPT・Claude：1枚ずつ顔の向きの角度を答えてもらい、フォルダ内で一番つじつまの合う割り当てにする
+  const per=Math.max(1,maxImgs(p)),Ys=[];
+  for(let i=0;i<list.length;i+=per){
+    const part=list.slice(i,i+per),cs=[];for(const it of part)cs.push(shrink(await getStill(it),768));
+    const q=ask(`${part.length===1?'This photo shows':`These ${part.length} photos, in order, show`} the head and face of a person for a before/after comparison tool. Do not describe or judge the person.
+For each photo estimate how far the head is turned to the side (yaw), judged ONLY by where the tip of the nose points IN THE PICTURE:
+- 0 = facing the camera straight on (both eyes and both cheeks about equally visible)
+- +45 = turned so the nose points toward the RIGHT edge of the image (both eyes still visible, the far eye looks narrower)
+- -45 = the same, toward the LEFT edge of the image
+- +90 = full profile with the nose pointing at the RIGHT edge (only one eye visible); -90 = full profile toward the LEFT edge
+Use the picture's left and right, not the person's own left and right. Ignore hair, clothing and expression.
+Return ONLY JSON {"images":[{"nose_points":"camera"|"image_right"|"image_left","eyes_visible":2|1,"yaw":int}, ...]} with exactly ${part.length} entr${part.length>1?'ies':'y'} in the same order as the photos.`,cs,p);
+    const j=isClaudeP(p)?await q:await withTimeout(q,360000),I=Array.isArray(j.images)?j.images:[];
+    part.forEach((_,k)=>{const o=I[k]||{};let y=+o.yaw;const s=o.nose_points==='image_right'?1:o.nose_points==='image_left'?-1:0;
+      if(!isFinite(y)||o.yaw==null)y=s?s*45:o.nose_points==='camera'?0:null;
+      if(y!=null){y=Math.max(-90,Math.min(90,y));
+        if(s&&Math.sign(y)!==s)y=s*Math.max(Math.abs(y),30);          // 角度の符号と「鼻の向き」の答えが食い違うときは、鼻の向きを採用
+        if(o.nose_points==='camera'&&Math.abs(y)>30)y=Math.sign(y)*30;
+        if(+o.eyes_visible===1&&Math.abs(y)<70)y=(Math.sign(y)||s||1)*80}  // 片目しか見えない＝ほぼ真横
+      Ys.push(y==null?null:{yaw:y})});
+  }
+  if(!Ys.some(Boolean))throw{code:'invalid_json'};
+  const map=bestAssign(catScores('face',[],Ys),list.length,CATLBL.face);
+  list.forEach((it,i)=>{it.label=map[i];it.yaw=Ys[i]?Ys[i].yaw:undefined;it.how=Ys[i]?'ai':'order'});
+}
 /* 顔の向き：鼻と両耳の位置関係から（写真の上で鼻が右を向いていれば「右」） */
 function faceLabel(L){
   if(!L)return null;const v=i=>L[i].visibility??1,ex=(L[7].x+L[8].x)/2,w=Math.abs(L[7].x-L[8].x)+.02,r=(L[0].x-ex)/w;
@@ -1361,8 +1493,9 @@ async function classifyCat(cat,items){
       try{slog('cat'+cat+g,'端末内AIを準備しています…（初回は回線により1分ほど）','run');await poseReady();
         const Ls=[],Fs=[];
         for(const [n,it] of list.entries()){slog('cat'+cat+g,`${CATS.find(c=>c.k===cat).l}（${g==='before'?'Before':'After'}）を見比べています… ${n+1}/${list.length}`,'run');
-          let L=null;try{L=await withTimeout(poseOf(await getStill(it)),15000)}catch(e){}
-          const f=featOf(L);if(it.feat===undefined)it.feat=f;Ls.push(L);Fs.push(f)}
+          let L=null;if(cat==='face'){try{L=await faceYawOf(await getStill(it))}catch(e){}it.yaw=L?L.yaw:undefined;L=L&&{yaw:L.yaw}}   // 顔：顔の向きの角度（体の骨格は使わない）
+          else try{L=await withTimeout(poseOf(await getStill(it)),15000)}catch(e){}
+          const f=cat==='face'?null:featOf(L);if(it.feat===undefined)it.feat=f;Ls.push(L);Fs.push(f)}
         // フォルダ内の写真を見比べ、全組み合わせの中で一番つじつまの合う割り当てにする
         const sc=catScores(cat,Fs,Ls);Fs.forEach((f,i)=>{const lg=cat!=='face'&&learnGuess(f);const j=labels.indexOf(lg);if(j>=0)sc[i][j]+=1.5});
         const map=bestAssign(sc,list.length,labels);list.forEach((it,i)=>{it.label=map[i];it.how=(Fs[i]||cat==='face'&&Ls[i])?'local':'order'})
@@ -1373,7 +1506,7 @@ async function classifyCat(cat,items){
     if(!done&&remoteDet()){
       const p=remoteDet();
       try{slog('cat'+cat+g,`${CATS.find(c=>c.k===cat).l}（${g==='before'?'Before':'After'}）をAIで判定中…`,'run');
-        if(cat==='feet')await classifyToes(p,list);else{const L=await classifyRemote(p,list,labels);list.forEach((it,k)=>{it.label=labels.includes(L[k])?L[k]:null;it.how='ai'})}
+        if(cat==='feet')await classifyToes(p,list);else if(cat==='face')await classifyFacesRemote(p,list);else{const L=await classifyRemote(p,list,labels);list.forEach((it,k)=>{it.label=labels.includes(L[k])?L[k]:null;it.how='ai'})}
         const rest=labels.filter(x=>!list.some(it=>it.label===x));list.filter(it=>!it.label).forEach(it=>{it.label=rest.shift()||'other';it.how='order'});
         done=true}catch(e){slog('cat'+cat+g+'e','AIでの判定に失敗しました（理由：'+whyFail(e)+'）','err')}
     }
@@ -1416,11 +1549,9 @@ function catScores(cat,feats,Ls){
     const fs=zs(fsRaw),dir=zs(dirRaw);
     return feats.map((f,i)=>labels.map(lb=>lb==='full_front'?sw[i]+fs[i]:lb==='full_back'?sw[i]-fs[i]:lb==='full_left'?-sw[i]*1.5-dir[i]:-sw[i]*1.5+dir[i]));
   }
-  if(cat==='face'){
-    const r=Ls.map(L=>{if(!L)return null;const v=q=>L[q].visibility??1,ex=(L[7].x+L[8].x)/2,w=Math.abs(L[7].x-L[8].x)+.02;let x=(L[0].x-ex)/w;if(Math.min(v(7),v(8))<.35)x+=Math.sign(x||1)*.6;return x});
-    const tgt={face_front:0,face_r45:.35,face_l45:-.35,face_right:1,face_left:-1};
-    // 向きの大きさの順位も使う（正面＝一番小さい、横向き＝一番大きい）
-    return r.map(x=>labels.map(lb=>x==null?0:-Math.abs(x-tgt[lb])*3));
+  if(cat==='face'){ // 顔：測った角度と、各スロットの角度（正面0・45°・真横90°）の近さ
+    const tgt={face_front:0,face_r45:45,face_l45:-45,face_right:90,face_left:-90};
+    return Ls.map(Y=>labels.map(lb=>Y&&isFinite(Y.yaw)?-Math.abs(Math.max(-90,Math.min(90,Y.yaw))-tgt[lb])/15:0));
   }
   return feats.map(()=>labels.map(()=>0));
 }
@@ -1433,7 +1564,8 @@ function bestAssign(score,n,labels){
     if(n-i>m-used.filter(Boolean).length){cur[i]=-1;rec(i+1,acc-5)}
   };
   if(n<=7)rec(0,0);
-  if(!bestMap)bestMap=Array.from({length:n},(_,i)=>i<m?i:-1);
+  if(!bestMap){const pr=[];for(let i=0;i<n;i++)for(let j=0;j<m;j++)pr.push([score[i][j]-.02*Math.abs(i-j),i,j]);pr.sort((a,b)=>b[0]-a[0]);   // 写真が多いときは、点数の高い組から順に決める
+    bestMap=new Array(n).fill(-1);const ui=new Set(),uj=new Set();for(const [,i,j] of pr){if(ui.has(i)||uj.has(j))continue;bestMap[i]=j;ui.add(i);uj.add(j)}}
   return bestMap.map(j=>j>=0?labels[j]:'other');
 }
 
@@ -1566,7 +1698,9 @@ async function classifyAll(items){
     try{
       slog('ai','端末内AIを準備しています…（初回は回線により1分ほど）','run');try{await poseReady()}catch(e){aiUI();throw e}slog('ai','端末内AIの準備ができました','ok');
       for(const [n,it] of items.entries()){slog('cls',`写真の向きを判定中… ${n+1}/${items.length}`,'run');
-        try{const f=await withTimeout(featForItem(it),15000);it.label=learnGuess(f)||labelFromFeat(f);it.how='local'}catch(e){it.label='other';it.how='err'}drawLib()}
+        try{const f=await withTimeout(featForItem(it),15000);let fl=null;if(!f||(f.headIn&&!f.hipsIn&&!f.kneesIn)){try{const Y=await faceYawOf(await getStill(it));if(Y&&Y.how==='face'&&Y.big>.15){fl=faceLabelYaw(Y.yaw);it.yaw=Y.yaw}}catch(e){}}   // 顔のアップは顔の向きで
+          it.label=fl||learnGuess(f)||labelFromFeat(f);it.how='local'}catch(e){it.label='other';it.how='err'}drawLib()}
+      for(const g of ['before','after']){const fz=items.filter(x=>x.grp===g&&CATLBL.face.includes(x.label)&&isFinite(x.yaw)).sort((a,b)=>(a.order||0)-(b.order||0));if(fz.length>1){const map=bestAssign(catScores('face',[],fz.map(x=>({yaw:x.yaw}))),fz.length,CATLBL.face);fz.forEach((x,i)=>{x.label=map[i]})}}   // 顔どうしで同じスロットが重ならないように
       for(const g of ['before','after'])items.filter(x=>x.grp===g&&CATLBL.feet.includes(x.label)).sort((a,b)=>(a.order||0)-(b.order||0)).forEach((x,i)=>{x.label=CATLBL.feet[i]||'other';x.how='order'});   // 端末内AIは足指の形を見分けられないため、撮影順に割り当てる
       slog('cls',`写真${items.length}枚の向きを判定しました（端末内AI）`,'ok');return 'local';
     }catch(e){slog('ai',inClaude?'claude.ai上では端末内AIを使えないため、Claudeで判定します':'端末内AIを読み込めませんでした（通信状況やブラウザの対応を確認してください）',inClaude?'info':'err')}
@@ -1802,6 +1936,7 @@ function hintText(def,s){
   if(!aiReady('det')&&sd.still&&!alignedSide(def,sd))t+='（自動合わせ：'+aiNeed('det')+'）';
   if(o.still&&!alignedSide(def,o)&&!(o.detecting))t+=` ／ ${on}はまだサイズ合わせ前`;else if(o.detecting)t+=` ／ ${on}は自動で合わせています…`;else if(!o.still)t+=` ／ ${on}の素材が未選択`;
   if(sd.still&&sd.rot)t+=`（撮影時の傾き${Math.abs(sd.rot).toFixed(1)}°を床・壁の線でまっすぐにしました）`;else if(sd.still&&sd.rotNote)t+=`（${sd.rotNote}）`;
+  {const ia=item(sd.src);if(sd.still&&ia&&ia.autoRot)t+='（横向き・逆さまだった写真を自動で正しい向きにしました。違っていれば「素材」の「↻ この写真を90°回す」で直せます）'}
   return{t,warn};
 }
 function drawEditor(){
@@ -1883,6 +2018,15 @@ async function choose(it){
   if(!PTK(tool||'')){const nu=!aiReady('det')&&nextUnset(defOf(cur),sd);tool=nu?nu.k:null}   // 選んでいる項目はそのままtab=it.type==='video'?'vid':null;autoAlign(defOf(cur),sd);drawEditor();fitStage();
 }
 $$('[data-side]').forEach(b=>b.onclick=()=>{side=b.dataset.side;const sd=S(cur)[side];if(!sd.still)tab='src';drawEditor()});
+/* 素材の写真を手で90°回す（自動で直らなかった写真用） */
+$('#rotSrc').onclick=async()=>{
+  const sd=S(cur)[side],it=item(sd.src);
+  if(!it||it.type!=='image'){toast(it?'回せるのは写真です（動画は回せません）':'先にこの面の写真を選んでください');return}
+  await getStill(it);it.full=rotCW(it.full,1);it.up=((it.up||0)+1)%4;it.autoRot=0;it.thumb=shrink(it.full,320);it.feat=undefined;
+  for(const k of [...detCache.keys()])if(k.startsWith(it.id+'@'))detCache.delete(k);
+  for(const m in st)for(const id in st[m])for(const g of ['before','after']){const x=st[m][id][g];if(x.src===it.id){const def=MODES[m].list.find(d=>d.id===id);if(def)await placeInto(def,x,it,0)}}
+  undoStack().length=0;redoStack().length=0;drawLib();drawGrid();drawEditor();toast('写真を右に90°回しました',1800);
+};
 let busy=false,want=null,seekTimer=0;
 async function seekTo(t){
   const sd=S(cur)[side],it=item(sd.src);if(!it||it.type!=='video')return;
@@ -2307,7 +2451,7 @@ function wkState(){
   const sd=x=>{const o={};for(const k of SDK)o[k]=x[k];o.tg=noCv(x.tg);o.reg=noCv(x.reg);o.pend=!!(x.detecting||x.lining);return o},slots={};
   for(const m in st){slots[m]={};for(const id in st[m]){const s=st[m][id];if(!(s.before.src||s.after.src||s.comment||s.texts.length||s.shapes.length||s.style))continue;
     slots[m][id]={before:sd(s.before),after:sd(s.after),comment:s.comment,est:s.est,lines:s.lines,bri:s.bri,inc:s.inc,texts:s.texts,shapes:s.shapes,style:s.style}}}
-  const items=[...lib.before,...lib.after].map(it=>({id:it.id,grp:it.grp,cat:it.cat,order:it.order,name:it.name,kind:it.kind,type:it.type,dur:it.dur,label:it.label,how:it.how,walk:it.walk}));
+  const items=[...lib.before,...lib.after].map(it=>({id:it.id,grp:it.grp,cat:it.cat,order:it.order,name:it.name,kind:it.kind,type:it.type,dur:it.dur,label:it.label,how:it.how,walk:it.walk,up:it.up,autoRot:it.autoRot}));
   return JSON.stringify({items,slots,gStyle,mode,cur,rec:$('#rec').value,uid,ordN,txN,shN});
 }
 const wkHas=()=>lib.before.length+lib.after.length>0;
@@ -2343,7 +2487,7 @@ async function wkRestore(w){
   for(const [n,i] of z.items.entries()){
     toast(`前回の作業を読み込み中 ${n+1}/${z.items.length}`,60000);
     try{const r=await idbReq(WK.db.transaction('files').objectStore('files').get(w.id+'/'+i.id));if(!r)throw new Error('none');
-      const file=r.file instanceof File?r.file:new File([r.file],r.name,{type:r.ftype}),it={...i,file,url:URL.createObjectURL(file),q:Promise.resolve(),thumb:await anyDecode(r.thumb)};
+      const file=r.file instanceof File?r.file:new File([r.file],r.name,{type:r.ftype}),it={...i,file,url:URL.createObjectURL(file),q:Promise.resolve(),thumb:await anyDecode(r.thumb)};if(it.up)it.thumb=rotCW(it.thumb,it.up);   // 回した写真は一覧の小さい画像も同じ向きに
       if(it.type==='video'){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.setAttribute('playsinline','');v.preload='auto';v.src=it.url;try{v.load()}catch(e){}
         await new Promise((res,rej)=>{v.onloadeddata=res;v.onerror=()=>rej(new Error('video'));setTimeout(res,20000)});it.el=v}
       lib[it.grp].push(it);WK.files.add(it.id)}catch(e){lost.push(i.name)}
